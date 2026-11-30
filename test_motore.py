@@ -720,7 +720,7 @@ def _voce_poi_silenzio():
 def test_taglia_silenzio_prima_e_dopo():
     audio = _voce_poi_silenzio()  # 1 s silenzio, 2 s voce, 2 s silenzio
     t = motore.taglia_silenzio(audio, 200)
-    assert 2.0 <= t.size / FREQ <= 2.7
+    assert 2.0 <= t.size / FREQ <= 3.0  # 0,3 s prima e 0,6 s dopo la voce
     assert motore.taglia_silenzio(np.zeros(FREQ, np.int16), 200).size == FREQ  # tutto silenzio: invariato
 
 
@@ -836,3 +836,89 @@ def test_normalizza_volume_alza_le_voci_basse_e_non_abbassa():
     rumore = (np.random.default_rng(0).normal(0, 20, FREQ)).astype(np.int16)
     assert np.abs(motore.normalizza_volume(rumore)).max() <= np.abs(rumore).max() * 8 + 50  # guadagno limitato
     assert motore.normalizza_volume(np.zeros(0, np.int16)).size == 0
+
+
+# ---------------------------------------------------------------- fine delle frasi negli audio lunghi
+
+def _voce_lunga(secondi_voce: float, silenzio_finale: float = 1.0, ampiezza: float = 4000) -> np.ndarray:
+    t = np.arange(int(FREQ * secondi_voce))
+    voce = (np.sin(t / 8) * ampiezza).astype(np.int16)
+    return np.concatenate([voce, np.zeros(int(FREQ * silenzio_finale), np.int16)])
+
+
+def test_taglia_silenzio_non_taglia_la_fine_detta_piano():
+    forte = (np.sin(np.arange(FREQ * 2) / 8) * 4000).astype(np.int16)
+    piano = (np.sin(np.arange(FREQ) / 8) * 200).astype(np.int16)  # RMS ~140: sotto la soglia 200
+    audio = np.concatenate([forte, piano, np.zeros(FREQ * 2, np.int16)])
+    t = motore.taglia_silenzio(audio, 200)
+    assert t.size / FREQ >= 3.0  # l'ultima parola detta piano resta
+
+
+def test_unisci_coda_senza_ripetizioni():
+    assert motore.unisci_coda("Ci vediamo domani", "domani alle tre.") == "Ci vediamo domani alle tre."
+    assert motore.unisci_coda("Ci vediamo domani.", "Domani, alle tre.").endswith("domani. alle tre.")
+    assert motore.unisci_coda("Ciao", "") == "Ciao"
+    assert motore.unisci_coda("", "fine") == "fine"
+    assert motore.unisci_coda("a b c", "a b c") == "a b c"
+
+
+def test_fine_non_trascritta():
+    audio = _voce_lunga(40)
+    assert motore.fine_non_trascritta([{"start": 0, "end": 39.8}], audio, 200) is None
+    da = motore.fine_non_trascritta([{"start": 0, "end": 30.0}], audio, 200)
+    assert da is not None and 29 <= da <= 30
+    # dopo l'ultimo segmento c'è solo silenzio: niente da recuperare
+    assert motore.fine_non_trascritta([{"start": 0, "end": 40.0}], _voce_lunga(40, 5), 200) is None
+    assert motore.fine_non_trascritta([{"text": "x"}], audio, 200) is None
+
+
+def test_trascrivi_recupera_la_fine_saltata_da_whisper(monkeypatch):
+    """Audio da 40 s: Whisper si ferma al blocco da 30 s e salta gli ultimi 10. Si ritrascrive la fine."""
+    cfg = motore.carica_config()
+    cli = motore.ClientAI(cfg, "gsk_test")
+    durate = []
+
+    def post(url, timeout, **kw):
+        wav = kw["files"]["file"][1]
+        durate.append((len(wav) - 44) / 2 / FREQ)
+        if len(durate) == 1:
+            return RispostaFinta(200, {"text": " Prima parte fino a domani", "segments": [
+                {"text": " Prima parte fino a domani", "start": 0.0, "end": 30.0, "no_speech_prob": 0.01}]})
+        return RispostaFinta(200, {"text": " domani e questa è la fine.", "segments": [
+            {"text": " domani e questa è la fine.", "start": 0.0, "end": 9.5, "no_speech_prob": 0.01}]})
+
+    monkeypatch.setattr(cli.s, "post", post)
+    assert cli.trascrivi(_voce_lunga(40), cfg) == "Prima parte fino a domani e questa è la fine."
+    assert len(durate) == 2 and 9 < durate[1] < 12
+
+
+def test_trascrivi_se_la_fine_fallisce_tiene_il_resto(monkeypatch):
+    cfg = motore.carica_config()
+    cli = motore.ClientAI(cfg, "gsk_test")
+    n = []
+
+    def post(url, timeout, **kw):
+        n.append(1)
+        if len(n) == 1:
+            return RispostaFinta(200, {"text": " Prima parte", "segments": [
+                {"text": " Prima parte", "start": 0.0, "end": 30.0, "no_speech_prob": 0.01}]})
+        return RispostaFinta(400, {"error": {"message": "boh"}})
+
+    monkeypatch.setattr(cli.s, "post", post)
+    assert cli.trascrivi(_voce_lunga(40), cfg) == "Prima parte"
+
+
+def test_riscrittura_interrotta_non_taglia_la_fine():
+    cfg = motore.carica_config()
+    c = motore.ClientAI(cfg, "gsk_finto")
+    inviati = []
+
+    def finto(percorso, **kw):
+        inviati.append(kw["json"])
+        return {"choices": [{"message": {"content": "Testo tagliato a me"}, "finish_reason": "length"}]}
+
+    c._post = finto
+    grezzo = "parola " * 3000
+    testo, avviso = motore.riscrivi(c, cfg, grezzo, "normale")
+    assert testo == grezzo and avviso  # testo completo, non quello troncato
+    assert inviati[0]["max_completion_tokens"] > 4096

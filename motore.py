@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import requests
 
-VERSIONE = "1.4.1"
+VERSIONE = "1.4.2"
 CARTELLA = Path(__file__).resolve().parent
 FREQ = 16000  # Hz: quello che Whisper si aspetta
 LIVELLI_RISCRITTURA = ("fedele", "chiara", "ottimizzata")
@@ -70,7 +70,7 @@ PREDEFINITI: dict = {
     "audio": {
         "microfono": "",
         "microfono_sempre_aperto": False,
-        "coda_ms": 150,
+        "coda_ms": 350,
         "soglia_silenzio": 200,
         "durata_massima_min": 15,
         "suoni": True,
@@ -290,17 +290,55 @@ def _rms_finestre(audio: np.ndarray, freq: int = FREQ) -> np.ndarray:
     return np.sqrt((fr ** 2).mean(axis=1))
 
 
-def taglia_silenzio(audio: np.ndarray, soglia: float, freq: int = FREQ, margine: float = 0.3) -> np.ndarray:
+def taglia_silenzio(audio: np.ndarray, soglia: float, freq: int = FREQ, margine: float = 0.3,
+                    margine_fine: float = 0.6) -> np.ndarray:
     """Toglie il silenzio prima e dopo la voce, lasciando un margine. Whisper sul silenzio finale
-    tende a "inventare" frasi come "Grazie." o "Grazie a tutti.": meno silenzio, meno invenzioni."""
+    tende a "inventare" frasi come "Grazie." o "Grazie a tutti.": meno silenzio, meno invenzioni.
+    La fine si cerca con metà soglia e un margine più largo: a fine discorso la voce cala
+    (ultime sillabe, parole dette piano) e non va tagliata insieme al silenzio."""
     rms = _rms_finestre(audio, freq)
     sopra = np.flatnonzero(rms >= soglia)
     if sopra.size == 0:
         return audio
     n = int(freq * 0.03)
+    ultima = max(sopra[-1], int(np.flatnonzero(rms >= soglia * 0.5)[-1]))
     inizio = max(0, sopra[0] * n - int(freq * margine))
-    fine = min(audio.size, (sopra[-1] + 1) * n + int(freq * margine))
+    fine = min(audio.size, (ultima + 1) * n + int(freq * margine_fine))
     return audio[inizio:fine]
+
+
+def unisci_coda(testo: str, coda: str, massimo: int = 6) -> str:
+    """Attacca la coda trascritta a parte, togliendo le parole ripetute a cavallo del punto di taglio
+    (per esempio "…ci vediamo domani" + "domani alle tre" -> "…ci vediamo domani alle tre")."""
+    testo, coda = (testo or "").strip(), (coda or "").strip()
+    if not coda:
+        return testo
+    if not testo:
+        return coda
+    a, b = testo.split(), coda.split()
+    for k in range(min(massimo, len(a), len(b)), 0, -1):
+        if [_nudo(x) for x in a[-k:]] == [_nudo(x) for x in b[:k]]:
+            b = b[k:]
+            break
+    if not b:
+        return testo
+    return testo + " " + " ".join(b)
+
+
+def fine_non_trascritta(segmenti: list, audio: np.ndarray, soglia: float, freq: int = FREQ) -> float | None:
+    """Se Whisper si è fermato prima della fine della voce (succede sugli audio lunghi, nell'ultimo
+    blocco da 30 secondi), ritorna il secondo da cui ritrascrivere. Altrimenti None."""
+    try:
+        fine = max(float(x["end"]) for x in segmenti)
+    except (KeyError, TypeError, ValueError):
+        return None
+    durata = audio.size / freq
+    if durata - fine < 1.0:
+        return None
+    # almeno mezzo secondo di voce vera dopo l'ultima parola trascritta
+    if voce_nel_tratto(audio, soglia, fine + 0.2, durata, freq) < 0.5:
+        return None
+    return max(0.0, fine - 0.3)
 
 
 def normalizza_volume(audio: np.ndarray, picco: float = 16000.0, guadagno_max: float = 8.0) -> np.ndarray:
@@ -793,19 +831,35 @@ class ClientAI:
                                files={"file": ("audio.wav", wav, "audio/wav")}, data=dati)
                 if self.uso:
                     self.uso.registra(modello, secondi_audio=max(10.0, pezzo.size / FREQ))
-                segmenti = j.get("segments")
-                if isinstance(segmenti, list) and segmenti and all(isinstance(x, dict) for x in segmenti):
-                    buoni = [x for x in segmenti if not segmento_inventato(x, pezzo, soglia)]
-                    if len(buoni) < len(segmenti):
-                        log.info("Scartati %d segmenti inventati da Whisper", len(segmenti) - len(buoni))
-                        return " ".join((x.get("text") or "").strip() for x in buoni).strip()
-                return (j.get("text") or "").strip()
+                testo, segmenti = _testo_whisper(j, pezzo, soglia)
+                da = fine_non_trascritta(segmenti, pezzo, soglia) if segmenti else None
+                if da is not None:
+                    # Whisper ha saltato l'ultimo pezzo: lo si trascrive da solo e lo si attacca
+                    coda = pezzo[int(da * FREQ):]
+                    log.warning("Whisper si è fermato a %.1fs su %.1fs: ritrascrivo la fine",
+                                da, pezzo.size / FREQ)
+                    try:
+                        j2 = self._post("/audio/transcriptions", timeout=60, modello=modello,
+                                        files={"file": ("audio.wav", in_wav(normalizza_volume(coda)), "audio/wav")},
+                                        data=dati)
+                    except ErroreAPI as e:
+                        if e.stato == 401:
+                            raise
+                        log.warning("Ritrascrizione della fine non riuscita: %s", e)
+                        return testo  # meglio il testo senza la fine che perdere tutto
+                    if self.uso:
+                        self.uso.registra(modello, secondi_audio=max(10.0, coda.size / FREQ))
+                    testo = unisci_coda(testo, _testo_whisper(j2, coda, soglia)[0])
+                return testo
 
             self.ultimo_modello_trascrizione, testo = self._con_riserva(modelli, chiamata)
             testi.append(testo)
         return " ".join(t for t in testi if t)
 
     def rifinisci(self, sistema: str, grezzo: str, cfg: dict, livello: str = "chiara") -> str:
+        # spazio per la risposta proporzionato al testo: con 4096 fissi le dettature molto lunghe
+        # (più il ragionamento del modello) venivano troncate alla fine
+        massimo_token = min(16384, 4096 + len(grezzo))
         # ragionamento: basso per pulizia e chiarezza (veloce, poca quota), medio per l'ottimizzazione
         sforzo = cfg["ai"].get("ragionamento") or ("medium" if livello == "ottimizzata" else "low")
 
@@ -817,14 +871,14 @@ class ClientAI:
                     {"role": "user", "content": f"<trascrizione>\n{grezzo}\n</trascrizione>"},
                 ],
                 "temperature": 0.2,
-                "max_completion_tokens": 4096,
+                "max_completion_tokens": massimo_token,
             }
             if self.groq and "gpt-oss" in modello:
                 payload["reasoning_effort"] = sforzo
                 payload["include_reasoning"] = False
             elif self.groq and "qwen" in modello:
                 payload["reasoning_effort"] = "none"
-            j = self._post("/chat/completions", timeout=45, modello=modello, json=payload)
+            j = self._post("/chat/completions", timeout=45 + len(grezzo) / 200, modello=modello, json=payload)
             if self.uso:
                 try:
                     token = int((j.get("usage") or {}).get("total_tokens") or 0)
@@ -832,15 +886,31 @@ class ClientAI:
                     token = 0
                 self.uso.registra(modello, token=token)
             try:
-                testo = j["choices"][0]["message"].get("content") or ""
+                scelta = j["choices"][0]
+                testo = scelta["message"].get("content") or ""
             except (KeyError, IndexError, TypeError, AttributeError):
                 raise ErroreAPI(f"{modello}: risposta in formato inatteso")
+            if isinstance(scelta, dict) and scelta.get("finish_reason") == "length":
+                # testo interrotto a metà: meglio un altro modello o il testo non rifinito che una fine tagliata
+                raise ErroreAPI(f"{modello}: risposta interrotta (troppo lunga)")
             if not testo.strip():
                 raise ErroreAPI(f"{modello}: risposta vuota")
             return testo
 
         self.ultimo_modello, testo = self._con_riserva(cfg["ai"]["modelli"], chiamata)
         return testo
+
+
+def _testo_whisper(j: dict, audio: np.ndarray, soglia: float) -> tuple[str, list]:
+    """Testo di una risposta verbose_json senza le chiusure inventate, e i segmenti (tutti) se ci sono."""
+    segmenti = j.get("segments") if isinstance(j, dict) else None
+    if not (isinstance(segmenti, list) and segmenti and all(isinstance(x, dict) for x in segmenti)):
+        return (j.get("text") or "").strip() if isinstance(j, dict) else "", []
+    buoni = [x for x in segmenti if not segmento_inventato(x, audio, soglia)]
+    if len(buoni) < len(segmenti):
+        log.info("Scartati %d segmenti inventati da Whisper", len(segmenti) - len(buoni))
+        return " ".join((x.get("text") or "").strip() for x in buoni).strip(), segmenti
+    return (j.get("text") or "").strip(), segmenti
 
 
 # --------------------------------------------------------------------------- #
