@@ -1,5 +1,11 @@
 # Novità di Dettami
 
+## 1.4.2
+
+- Non si perde più la fine delle frasi nelle dettature lunghe: se il riconoscimento vocale si ferma prima della fine, Dettami ritrascrive da solo l'ultimo pezzo e lo aggiunge.
+- Dettami continua ad ascoltare un attimo di più dopo che rilasci il tasto, così l'ultima parola non viene tagliata, e tiene anche le ultime parole dette a voce più bassa.
+- La riscrittura di testi molto lunghi non si interrompe più a metà: se succede, viene inserito il testo completo.
+
 ## 1.4.1
 
 - La riscrittura non taglia più parti di quello che dici, e le istruzioni che detti per qualcun altro (per esempio un messaggio per Claude o per un cliente) restano nel testo invece di essere eseguite o tolte.

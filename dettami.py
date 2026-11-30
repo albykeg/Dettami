@@ -310,7 +310,8 @@ class Registratore:
         a = cfg["audio"]
         self.dispositivo = trova_microfono(a.get("microfono", ""))
         self.sempre_aperto = bool(a.get("microfono_sempre_aperto"))
-        self.coda = max(0, a.get("coda_ms", 150)) / 1000
+        # almeno 350 ms: con meno, chi rilascia il tasto sull'ultima parola la perdeva (prima erano 150)
+        self.coda = max(350, a.get("coda_ms", 350)) / 1000
         self.freq = FREQ
         self._lock = threading.Lock()
         self._blocchi: list[np.ndarray] = []
@@ -776,9 +777,9 @@ class App:
 
     def termina(self):
         self._ultima_attivita = time.monotonic()
+        self.in_elaborazione += 1  # subito: la coda dopo il rilascio dura qualche centinaio di ms
         audio = self.reg.ferma() if self.reg else np.zeros(0, np.int16)
         self.suona("fine")
-        self.in_elaborazione += 1
         self._aggiorna_icona()
         self.indicatore.mostra("elabora", "Sto scrivendo…", durata=None)
         self.lavori.put((audio, self.contesto, self.traduci, True))

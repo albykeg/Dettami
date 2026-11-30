@@ -74,7 +74,7 @@ solo_stessa_finestra = true   # se cambi finestra mentre elabora, mette il testo
 [audio]
 microfono = ""                # vuoto = microfono predefinito del sistema; oppure parte del nome, es. "Headset" o "Realtek"
 microfono_sempre_aperto = false   # true = zero ritardo all'avvio, ma l'icona del microfono attivo resta sempre accesa
-coda_ms = 150                 # continua a registrare un attimo dopo il rilascio, per non tagliare l'ultima parola
+coda_ms = 350                 # continua a registrare un attimo dopo il rilascio, per non tagliare l'ultima parola
 soglia_silenzio = 200         # alzala se registra rumore di fondo, abbassala se non ti sente (vedi prova.bat)
 durata_massima_min = 15
 suoni = true
